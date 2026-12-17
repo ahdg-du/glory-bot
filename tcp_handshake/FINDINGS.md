@@ -1,48 +1,43 @@
-# OB56 Gateway TCP Handshake — Live Findings (2026-01-17)
+# OB56 Gateway TCP Handshake — Live Findings (updated)
 
-## Setup
-- Target: `202.81.106.94:39699` (functional_addrs, login-data field 14, BD)
-- Auth token: farm-account JWT (MajorLogin), AES-128-CBC OB56 KEY/IV
+## Confirmed facts
 
-## Live capture (gateway_capture.pcap)
-```
-C->S  854B  7219 | uid(8B BE) | ts(4B BE) | 00000000 | len(4B BE) | AES(jwt)
-S->C    9B  0b 00000004 10 0b 20 0b
-C->S    2B  0219            (old keepalive)
-S->C    (close)
-```
+### Wire frames
+- **Server→client**: `[cmd:1][len:4 BE][payload]`
+  - cmd `0x0b`, payload `10 0b 20 0b` = protobuf `{2: 11, 4: 11}` (keystone/greeting)
+- **Client→server**: `[cmd:1][region:1][len:4 BE][payload]`
+  - Proof: `OnKeepAliveThread` @ 0x6d94354 calls
+    `TCPSession2::Send(cmd=0x02, data=null, count=0, region=[singleton+0x18])`
+    → matches legacy `0219` (cmd 0x02 + region 0x19 = BD). Same style as
+    `7219`(OnLine), `9219`(reconnect), `0319`(BR), `0519`(team).
+- Packet object built in Send: `{0x10: cmd byte, 0x11: region byte, 0x18: payload bytes}`
 
-## Decoded 9-byte response
-- Frame format confirmed: `[cmd:1][len:4 BE][payload]`
-- cmd = `0x0b`, payload = 4 bytes `10 0b 20 0b`
-- Payload parses as protobuf `{2: 11, 4: 11}` (tags 0x10, 0x20, both varint 11)
-- **Token-independent**: garbage token produces the identical 9B reply → server
-  keystone/greeting, not a token validation result.
-- **Sent on first data** (also seen when cmd 0x1d sent first, C3).
-- After the 9B packet the server waits; every probe payload we tried
-  (0x1d plain / AES / with-token, 0x0b echo, gin UserLogin) → immediate close.
-  Correct next packet NOT yet identified.
+### SecPlayerLogin (cmd 0x1d)
+- `SecPlayerLoginReq` protobuf body (serializer confirmed at 0x8843698 →
+  0x8fe7a44 protobuf WriteTo path):
+  `{1: area_id(3=WiFi/1=cellular), 2: "2.132.5", 3: arch(1-4), 4: is_new_client, 5: is_reconnect}`
+- Envelope: wrapper 0x336fa74 builds `{0x10: 6, 0x18: req_bytes}` (ProtoReq-like,
+  inner cmd/type = 6) and sends via session with cmd 0x1d.
 
-## From libil2cpp.so (method bodies in asm/)
-- `TCPSession2` resolved addresses in `resolved_addrs.txt`
-  (metadata v31 token → .rela.dyn addend → codeGenModule methodPointers, base 0xa7fe198).
-- `SecPlayerLoginReq` fields: area_id u32 (3 = WiFi, 1 = cellular),
-  client_version_code str, client_architecture u32, is_new_client u32,
-  is_reconnect u32.
-- `SecPlayerLogin(Boolean isReconnect)` @ 0x6334b00:
-  - builds SecPlayerLoginReq (.ctor @ 0x40cf4fc)
-  - area_id from network-reachability check (==4 → 3, else 1)
-  - client_architecture = f(SystemInfo), clamped {1..4}
-  - is_new_client = !this->0x26 (first login = 1)
-  - sends with **cmd = 0x1d**, w2 = 6, w5 = 1 → call 0x336fa74
-- `TCPSession2.Send(cmd, data, count, region)` @ 0x6d8e9e0: builds packet
-  object {0x10: byte cmd, 0x11: byte region, 0x18: byte[] payload},
-  payload AES-encrypted via `Encrypt` when watermark global (0x1c21) set.
-- `CreateAes(key, iv)` @ 0x6d914e8, `Encrypt(aes, data)` @ 0x6d92228.
+## Live probes (VPS → 202.81.106.94:39699, ~20 variants)
+| first pkt | server reply | after 2nd pkt |
+|---|---|---|
+| OnLine 7219 (valid JWT) | 9B keystone | close |
+| OnLine 7219 (garbage) | identical 9B | close |
+| 0219 keepalive | 9B keystone | close |
+| 0x1d + protobuf body (plain/AES) | 9B keystone | close |
+| 1d19 + protobuf/custom-binary (BE/LE/u16str, plain/AES) | 9B keystone | close |
+| 0x1d/0x06 + ProtoReq{6, req} envelope (plain/AES) | 9B keystone | close |
 
-## Next steps to crack the post-9B step
-1. Disassemble 0x336fa74 (Send wrapper from SecPlayerLogin) → exact wire
-   serialization of the cmd 0x1d packet (header bytes around the AES body).
-2. Disassemble TCPUnSerializeHandler target (OnRecvDataThread dispatcher) to
-   learn what the client expects after the 0x0b keystone.
-3. Re-probe with correct serialization once step 1 gives the header layout.
+Keystone is token-independent and arrives after ANY first client data.
+
+## Remaining blocker
+The exact client→server serializer is behind an il2cpp interface vtable call
+in OnSendDataThread (0x6d929ac: `ldp x9, x1, [x8, #0x1f8]; blr x9`) and the
+req→bytes conversion `0x8843698` (mode-dependent: 0x3de1c04 path vs protobuf
+path). Next steps:
+1. Resolve the vtable target of 0x6d929ac (il2cpp class vtables) → exact
+   header bytes the client writes around the AES payload.
+2. Check mode global at 0x884370c (`[class+0x30]`): decides protobuf vs
+   custom serializer — value must match live server (OB56).
+3. Re-probe with the exact frame once (1) lands.
