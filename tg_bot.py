@@ -329,7 +329,7 @@ def handle(msg: dict):
         send(chat, f"📊 ফার্ম পুল: <b>{len(pool)}</b> অ্যাকাউন্ট\n"
                    f"আজকের লাইক টার্গেট: <b>{len(today)}</b>")
         return
-    mi = re.match(r"^[!。]?info\s+(\d{6,15})\s*$", low)
+    mi = re.match(r"^[!。/]?info\s+(\d{6,15})\s*$", low)
     if mi:
         uid = int(mi.group(1))
         send(chat, "🔎 প্রোফাইল আনছি...")
@@ -339,7 +339,7 @@ def handle(msg: dict):
         else:
             send(chat, "❌ প্রোফাইল পাওয়া যায়নি — UID আর রিজিওন চেক করো।")
         return
-    m = re.match(r"^[!。]?bfb\s+([a-z]{2,4})\s+(\d{6,15})(?:\s+(\d{1,2}))?\s*$", low)
+    m = re.match(r"^[!。/]?bfb\s+([a-z]{2,4})\s+(\d{6,15})(?:\s+(\d{1,2}))?\s*$", low)
     if not m:
         send(chat, "❓ ফরম্যাট: <code>!bfb bd 123456789 5</code>")
         return
