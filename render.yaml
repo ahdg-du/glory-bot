@@ -1,0 +1,22 @@
+# Render Blueprint — BLACK FOX BD
+# Usage: Render Dashboard -> New -> Blueprint -> point at the repo holding this file.
+services:
+  - type: web
+    name: black-fox-bd
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: oregon
+    healthCheckPath: /api/ping
+    autoDeployTrigger: commit
+    envVars:
+      - key: PORT
+        value: 20000
+      - key: DATA_DIR
+        value: /data
+      - key: ADMIN_PASSWORD
+        sync: false          # set the real value in the dashboard
+    disk:
+      name: bfb-data
+      mountPath: /data
+      sizeGB: 1
