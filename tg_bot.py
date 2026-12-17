@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # GLORY Telegram Bot — @xaaap_bot
 # Commands: /start /ping /status | !bfb <region> <uid> [count]  -> likes via account farm
-import os, json, time, uuid, random, threading, warnings, urllib3
+import os, json, time, uuid, random, re, threading, warnings, urllib3
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
