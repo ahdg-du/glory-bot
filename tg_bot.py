@@ -2,6 +2,7 @@
 # GLORY Telegram Bot — @xaaap_bot
 # Commands: /start /ping /status | !bfb <region> <uid> [count]  -> likes via account farm
 import os, json, time, uuid, random, re, threading, warnings, urllib3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
@@ -19,6 +20,7 @@ USED_FILE = os.path.join(DATA_DIR, "like_usage.json")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 _lock = threading.Lock()
+LIKE_WORKERS = max(1, int(os.environ.get("LIKE_WORKERS", "10")))
 
 
 def _gd(rj, k):
@@ -100,9 +102,16 @@ def create_farm_account(region: str) -> dict:
     return acc
 
 
+def _server_of(acc: dict) -> str:
+    s = acc.get("server_url")
+    if isinstance(s, str) and s.startswith("http"):
+        return s.rstrip("/")
+    return "https://clientbp.ppmainecoonghj.com"
+
+
 def send_like(acc: dict, target_uid: int, region: str) -> bool:
     jwt = acc.get("jwt_token")
-    server = (acc.get("server_url") or "https://clientbp.ppmainecoonghj.com").rstrip("/")
+    server = _server_of(acc)
     if not jwt:
         return False
     body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
@@ -135,7 +144,7 @@ def get_profile(target_uid: int) -> dict:
     jwt = acc.get("jwt_token")
     if not jwt:
         return {}
-    server = (acc.get("server_url") or "https://clientbp.ppmainecoonghj.com").rstrip("/")
+    server = _server_of(acc)
     body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
     payload = AES.new(bytes(gg.Config.AES_KEY), AES.MODE_CBC, bytes(gg.Config.AES_IV)).encrypt(pad(body, 16))
     hdrs = {
@@ -236,64 +245,74 @@ def format_profile(p: dict) -> str:
 
 
 def deliver_likes(target_uid: int, region: str, count: int, progress=None):
-    done, used_today, fails = 0, 0, 0
-    usage = _load(USED_FILE, {})
+    region = (region or "BD").upper()
     today = time.strftime("%Y-%m-%d")
-    day_map = usage.get(today, {})
-    used_uids = set(day_map.get(str(target_uid), []))
+    with _lock:
+        usage = _load(USED_FILE, {})
+        used_uids = set(usage.get(today, {}).get(str(target_uid), []))
+    attempted = set()
+    done, fails = 0, 0
 
-    pool_all = _load(FARM_FILE, [])
-    attempts = 0
-    while done < count and attempts < count * 3 and attempts < 40:
-        attempts += 1
+    def try_like(acc: dict) -> dict:
+        a = acc
+        if not a.get("jwt_token"):
+            a = login_farm_account(a) or a
+        if a.get("jwt_token") and send_like(a, target_uid, region):
+            return a
+        a2 = login_farm_account(a)
+        if a2 and send_like(a2, target_uid, region):
+            return a2
+        return {}
+
+    def mark_used(acc: dict):
         with _lock:
-            pool_all = _load(FARM_FILE, [])
-        cand = None
-        for a in pool_all:
-            if a["uid"] in used_uids:
-                continue
-            if region and a.get("region", "").upper() != region.upper():
-                continue
-            cand = a
+            usage = _load(USED_FILE, {})
+            usage.setdefault(today, {}).setdefault(str(target_uid), [])
+            if acc["uid"] not in usage[today][str(target_uid)]:
+                usage[today][str(target_uid)].append(acc["uid"])
+            _save(USED_FILE, usage)
+        used_uids.add(acc["uid"])
+
+    for wave in range(4):
+        if done >= count:
             break
-        if cand is None:
-            if progress:
+        with _lock:
+            pool = _load(FARM_FILE, [])
+        cands = [a for a in pool
+                 if a["uid"] not in used_uids
+                 and a["uid"] not in attempted
+                 and a.get("region", "").upper() == region]
+        need = count - done
+        while len(cands) < need + 2 and fails < 6:
+            if progress and done == 0 and not cands:
                 progress(f"🏭 নতুন অ্যাকাউন্ট বানাচ্ছি... ({done}/{count} done)")
-            cand = create_farm_account(region or "BD")
-            if not cand:
+            na = create_farm_account(region)
+            if not na:
                 fails += 1
-                if fails >= 3:
-                    break
                 time.sleep(2)
                 continue
-        if not cand.get("jwt_token"):
-            cand = login_farm_account(cand)
-            if not cand:
-                fails += 1
-                time.sleep(1)
-                continue
-        ok = send_like(cand, target_uid, region or "BD")
-        if not ok:
-            cand2 = login_farm_account(cand)
-            if cand2 and send_like(cand2, target_uid, region or "BD"):
-                cand = cand2
-                ok = True
-        if ok:
-            done += 1
-            used_uids.add(cand["uid"])
-            with _lock:
-                usage = _load(USED_FILE, {})
-                usage.setdefault(today, {}).setdefault(str(target_uid), [])
-                if cand["uid"] not in usage[today][str(target_uid)]:
-                    usage[today][str(target_uid)].append(cand["uid"])
-                _save(USED_FILE, usage)
-            if progress and done < count:
-                progress(f"👍 {done}/{count} like delivered")
-        else:
-            fails += 1
-            if fails >= 5 and done == 0:
-                break
-            time.sleep(1)
+            cands.append(na)
+        if not cands:
+            break
+        batch = cands[:max(need * 2, 4)]
+        attempted.update(a["uid"] for a in batch)
+        with ThreadPoolExecutor(max_workers=min(LIKE_WORKERS, len(batch))) as ex:
+            futs = [ex.submit(try_like, a) for a in batch]
+            for fu in as_completed(futs):
+                res = fu.result()
+                if res:
+                    mark_used(res)
+                    done += 1
+                    if done >= count:
+                        for f2 in futs:
+                            f2.cancel()
+                        break
+                else:
+                    fails += 1
+        if fails >= 10 and done == 0:
+            break
+        if progress and done < count:
+            progress(f"👍 {done}/{count} like delivered")
     return done
 
 
@@ -400,7 +419,17 @@ def handle(msg: dict):
         return
     region, uid = m.group(1).upper(), int(m.group(2))
     count = min(int(m.group(3) or 5), 20)
-    send(chat, f"🚀 কাজ শুরু — <b>{count}</b> like → <b>{uid}</b> ({region})")
+    prof = get_profile(uid)
+    if prof and prof.get("nickname"):
+        send(chat,
+             "🎯 <b>টার্গেট পাওয়া গেছে</b>\n"
+             f"🆔 UID: <b>{prof.get('uid', uid)}</b>\n"
+             f"📛 নাম: <b>{prof['nickname']}</b>\n"
+             f"🌍 রিজিওন: <b>{prof.get('region') or region}</b> | ⭐ লেভেল: <b>{prof.get('level', 0)}</b>\n"
+             f"👍 বর্তমান লাইক: <b>{prof.get('liked', 0)}</b>\n\n"
+             f"🚀 <b>{count}</b> like পাঠাচ্ছি ({region}) — একবারে সমান্তরালভাবে...")
+    else:
+        send(chat, f"🚀 কাজ শুরু — <b>{count}</b> like → <b>{uid}</b> ({region})")
 
     state = {"last": 0}
 
@@ -412,7 +441,10 @@ def handle(msg: dict):
 
     done = deliver_likes(uid, region, count, progress)
     if done > 0:
-        send(chat, f"✅ সম্পন্ন — <b>{done}/{count}</b> like delivered → <b>{uid}</b>")
+        p2 = get_profile(uid)
+        now_likes = p2.get("liked", "?") if p2 else "?"
+        send(chat, f"✅ সম্পন্ন — <b>{done}/{count}</b> like delivered → <b>{uid}</b>\n"
+                   f"👍 এখন মোট লাইক: <b>{now_likes}</b>")
     else:
         send(chat, f"❌ ব্যর্থ — এখনই লাইক দেওয়া গেল না (সার্ভার বা অ্যাকাউন্ট সমস্যা)। পরে আবার চেষ্টা করো।")
 
