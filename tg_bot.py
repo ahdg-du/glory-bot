@@ -122,6 +122,118 @@ def send_like(acc: dict, target_uid: int, region: str) -> bool:
         return False
 
 
+def get_profile(target_uid: int) -> dict:
+    """Fetch full profile info via GetPlayerPersonalShow using a farm account."""
+    import random as _r
+    pool = farm_pool()
+    acc = pool[0] if pool else create_farm_account("BD")
+    if not acc:
+        return {}
+    if not acc.get("jwt_token"):
+        acc = login_farm_account(acc) or {}
+    jwt = acc.get("jwt_token")
+    if not jwt:
+        return {}
+    server = (acc.get("server_url") or "https://clientbp.ppmainecoonghj.com").rstrip("/")
+    body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
+    payload = AES.new(bytes(gg.Config.AES_KEY), AES.MODE_CBC, bytes(gg.Config.AES_IV)).encrypt(pad(body, 16))
+    hdrs = {
+        "Authorization": f"Bearer {jwt}",
+        "X-Unity-Version": "2018.4.12f1", "X-GA": "v1 1",
+        "X-GA-SV": str(int(time.time())), "ReleaseVersion": gg.Config.RELEASE_VER,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+    }
+    try:
+        resp = requests.post(f"{server}/GetPlayerPersonalShow", headers=hdrs, data=payload, timeout=10, verify=False)
+    except Exception:
+        return {}
+    if resp.status_code != 200 or not resp.content:
+        return {}
+    d = gg.decode_protobuf_dict(resp.content)
+    if not d or "1" not in d:
+        return {}
+    basic_raw = d["1"]["data"] if isinstance(d["1"], dict) else d["1"]
+    b = gg.decode_protobuf_dict(basic_raw) or {}
+
+    def _unw(k):
+        v = b.get(str(k))
+        if isinstance(v, dict):
+            return v.get("data")
+        return v
+
+    def _vi(k, dv=None):
+        try:
+            return int(_unw(k))
+        except Exception:
+            return dv
+
+    def _vs(k):
+        v = _unw(k)
+        if isinstance(v, (bytes, bytearray)):
+            return v.decode("utf-8", "replace")
+        return v if isinstance(v, str) else ""
+
+    out = {
+        "uid": _vi(1, target_uid),
+        "nickname": _vs(3),
+        "region": _vs(5),
+        "level": _vi(6, 0),
+        "exp": _vi(7, 0),
+        "liked": _vi(21, 0),
+        "rank": _vi(14, 0),
+        "ranking_points": _vi(15, 0),
+        "cs_rank": _vi(30, 0),
+        "cs_points": _vi(31, 0),
+        "has_elite_pass": _vi(17, 0),
+        "last_login": _vi(24, 0),
+    }
+    # clan basic info (response field 6)
+    if "6" in d and isinstance(d["6"], dict):
+        c = gg.decode_protobuf_dict(d["6"]["data"]) or {}
+        name = c.get("2")
+        if isinstance(name, dict):
+            name = name.get("data")
+        if isinstance(name, (bytes, bytearray)):
+            out["clan_name"] = name.decode("utf-8", "replace")
+        elif isinstance(name, str):
+            out["clan_name"] = name
+        cid = c.get("1")
+        if isinstance(cid, dict):
+            cid = cid.get("data")
+        if cid is not None:
+            out["clan_id"] = cid
+    return out
+
+
+def format_profile(p: dict) -> str:
+    import datetime
+    ll = ""
+    if p.get("last_login"):
+        try:
+            ll = datetime.datetime.utcfromtimestamp(p["last_login"]).strftime("%Y-%m-%d %H:%M UTC")
+        except Exception:
+            ll = str(p["last_login"])
+    lines = [
+        "👤 <b>PROFILE INFO</b>",
+        "━━━━━━━━━━━━━━━",
+        f"🆔 UID: <b>{p.get('uid', '?')}</b>",
+        f"📛 নাম: <b>{p.get('nickname') or '?'}</b>",
+        f"🌍 রিজিওন: <b>{p.get('region') or '?'}</b>",
+        f"⭐ লেভেল: <b>{p.get('level', '?')}</b>  (EXP {p.get('exp', 0)})",
+        f"👍 লাইক: <b>{p.get('liked', 0)}</b>",
+        f"🏆 BR র‍্যাংক পয়েন্ট: <b>{p.get('ranking_points', 0)}</b>",
+        f"⚔️ CS পয়েন্ট: <b>{p.get('cs_points', 0)}</b>",
+    ]
+    if p.get("clan_name"):
+        lines.append(f"🛡️ গিল্ড: <b>{p['clan_name']}</b>")
+    if p.get("has_elite_pass"):
+        lines.append("💎 এলিট পাস: আছে")
+    if ll:
+        lines.append(f"🕓 শেষ লগইন: {ll}")
+    return "\n".join(lines)
+
+
 def deliver_likes(target_uid: int, region: str, count: int, progress=None):
     done, used_today, fails = 0, 0, 0
     usage = _load(USED_FILE, {})
@@ -205,7 +317,7 @@ def handle(msg: dict):
         send(chat, "🖤 <b>GLORY BOT</b> (OB56)\n\n"
                    "<code>!bfb region uid [count]</code> — প্রোফাইলে লাইক পাঠাও\n"
                    "উদাহরণ: <code>!bfb bd 8581275388 5</code>\n\n"
-                   "/status — ফার্ম পুল দেখাও\n/ping — বট লাইভ কিনা চেক")
+                   "/info uid — প্রোফাইলের ফুল ইনফো\n/status — ফার্ম পুল দেখাও\n/ping — বট লাইভ কিনা চেক")
         return
     if low.startswith("/ping"):
         send(chat, "✅ লাইভ — @xaaap_bot, OB56 ইঞ্জিন চালু")
@@ -216,6 +328,16 @@ def handle(msg: dict):
         today = usage.get(time.strftime("%Y-%m-%d"), {})
         send(chat, f"📊 ফার্ম পুল: <b>{len(pool)}</b> অ্যাকাউন্ট\n"
                    f"আজকের লাইক টার্গেট: <b>{len(today)}</b>")
+        return
+    mi = re.match(r"^[!。]?info\s+(\d{6,15})\s*$", low)
+    if mi:
+        uid = int(mi.group(1))
+        send(chat, "🔎 প্রোফাইল আনছি...")
+        p = get_profile(uid)
+        if p and p.get("nickname"):
+            send(chat, format_profile(p))
+        else:
+            send(chat, "❌ প্রোফাইল পাওয়া যায়নি — UID আর রিজিওন চেক করো।")
         return
     m = re.match(r"^[!。]?bfb\s+([a-z]{2,4})\s+(\d{6,15})(?:\s+(\d{1,2}))?\s*$", low)
     if not m:
