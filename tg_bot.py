@@ -6,6 +6,7 @@ import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 import guest_generator as gg
+import automation as auto
 
 urllib3.disable_warnings()
 warnings.filterwarnings("ignore")
@@ -317,7 +318,12 @@ def handle(msg: dict):
         send(chat, "🖤 <b>GLORY BOT</b> (OB56)\n\n"
                    "<code>!bfb region uid [count]</code> — প্রোফাইলে লাইক পাঠাও\n"
                    "উদাহরণ: <code>!bfb bd 8581275388 5</code>\n\n"
-                   "/info uid — প্রোফাইলের ফুল ইনফো\n/status — ফার্ম পুল দেখাও\n/ping — বট লাইভ কিনা চেক")
+                   "/info uid — প্রোফাইলের ফুল ইনফো\n"
+                   "!farm — সব ফার্ম অ্যাকাউন্টে ডেইলি চেক-ইন\n"
+                   "!wallet — ফার্ম পুলের মোট গোল্ড\n"
+                   "!mail — ফার্ম মেইল স্ক্যান\n"
+                   "!presence on/off — প্রেজেন্স হার্টবিট\n"
+                   "/status — ফার্ম পুল দেখাও\n/ping — বট লাইভ কিনা চেক")
         return
     if low.startswith("/ping"):
         send(chat, "✅ লাইভ — @xaaap_bot, OB56 ইঞ্জিন চালু")
@@ -326,8 +332,57 @@ def handle(msg: dict):
         pool = _load(FARM_FILE, [])
         usage = _load(USED_FILE, {})
         today = usage.get(time.strftime("%Y-%m-%d"), {})
+        st = auto.load_state()
         send(chat, f"📊 ফার্ম পুল: <b>{len(pool)}</b> অ্যাকাউন্ট\n"
-                   f"আজকের লাইক টার্গেট: <b>{len(today)}</b>")
+                   f"আজকের লাইক টার্গেট: <b>{len(today)}</b>\n"
+                   f"🤖 Presence: <b>{'চালু' if st.get('presence') else 'বন্ধ'}</b>\n"
+                   f"📅 শেষ চেক-ইন: {st.get('last_checkin') or '—'}")
+        return
+    if low.startswith(("!farm", "/farm")):
+        pool = _load(FARM_FILE, [])
+        if not pool:
+            send(chat, "❌ ফার্ম পুল খালি।")
+            return
+        send(chat, f"🤖 <b>{len(pool)}</b> অ্যাকাউন্টে ডেইলি চেক-ইন চালু...")
+        res = auto.checkin_all(pool, progress=lambda t: send(chat, t))
+        ok = sum(1 for r in res.values() if "error" not in r)
+        send(chat, f"✅ ফার্ম সম্পন্ন — <b>{ok}/{len(pool)}</b> অ্যাকাউন্ট সফল")
+        return
+    if low.startswith(("!wallet", "/wallet")):
+        pool = _load(FARM_FILE, [])
+        tot, ok = 0, 0
+        for acc in pool:
+            jwt = acc.get("jwt_token")
+            server = (acc.get("server_url") or "").rstrip("/")
+            if jwt and server:
+                w = auto.wallet(jwt, server)
+                if "gold" in w:
+                    tot += w["gold"]
+                    ok += 1
+            time.sleep(0.5)
+        send(chat, f"💰 ওয়ালেট — <b>{ok}</b> অ্যাকাউন্ট, মোট গোল্ড: <b>{tot:,}</b>")
+        return
+    if low.startswith(("!mail", "/mail")):
+        pool = _load(FARM_FILE, [])
+        lines = []
+        for acc in pool[:3]:
+            jwt = acc.get("jwt_token")
+            server = (acc.get("server_url") or "").rstrip("/")
+            if jwt and server:
+                ml = auto.mail_list(jwt, server, limit=3)
+                if "mails" in ml:
+                    lines.append(f"🆔 {acc.get('uid')}: {ml['count']} মেইল — " +
+                                 "; ".join(m["title"][:25] for m in ml["mails"][:2]))
+            time.sleep(0.5)
+        send(chat, "📬 <b>মেইল</b>\n" + ("\n".join(lines) if lines else "— কিছু নেই"))
+        return
+    if low.startswith(("!presence", "/presence")):
+        arg = low.split()[-1] if " " in low else ""
+        st = auto.load_state()
+        if arg in ("on", "off"):
+            st["presence"] = (arg == "on")
+            auto.save_state(st)
+        send(chat, f"🤖 Presence Bot: <b>{'চালু' if st.get('presence') else 'বন্ধ'}</b> (প্রতি ১০ মিনিটে হার্টবিট)")
         return
     mi = re.match(r"^[!。/]?info\s+(\d{6,15})\s*$", low)
     if mi:
@@ -363,6 +418,7 @@ def handle(msg: dict):
 
 
 def main():
+    threading.Thread(target=auto.start_background, args=(lambda t: None,), daemon=True).start()
     offset = 0
     while True:
         try:

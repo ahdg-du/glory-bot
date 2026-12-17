@@ -4089,6 +4089,9 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/admin/bulk", api_admin_bulk_action)
     app.router.add_get("/api/admin/logs", api_admin_logs)
 
+    from farm_page import register_farm_routes
+    register_farm_routes(app)
+
     return app
 
 
