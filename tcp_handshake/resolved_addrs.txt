@@ -1,0 +1,26 @@
+// Resolved via global-metadata-dec.dat (v31) + .rela.dyn + codeGenModule methodPointers (base 0xa7fe198)
+// libil2cpp.so OB56 — disassembled with capstone ARM64
+
+SetInitWatermark                 VA 0x6d8da5c  file_off 0x6d89a5c
+.ctor                            VA 0x6d8d5e0  file_off 0x6d895e0
+OpenUTCTime                      VA 0x6d8d984  file_off 0x6d89984
+CreateAes                        VA 0x6d914e8  file_off 0x6d8d4e8
+ConsumeLastExceptionMessage      VA 0x6d8db1c  file_off 0x6d89b1c
+RecordLastException              VA 0x6d91674  file_off 0x6d8d674
+Connect                          VA 0x6d8e04c  file_off 0x6d8a04c
+OnConnected                      VA 0x6d917e0  file_off 0x6d8d7e0
+Connected                        VA 0x6d90ff4  file_off 0x6d8cff4
+ConnectPending                   VA 0x6d91090  file_off 0x6d8d090
+Closed                           VA 0x6d90b9c  file_off 0x6d8cb9c
+GetCloseState                    VA 0x6d913d0  file_off 0x6d8d3d0
+Send                             VA 0x6d8e9e0  file_off 0x6d8a9e0
+GetTCPPackets                    VA 0x6d8f380  file_off 0x6d8b380
+Close                            VA 0x6d906f4  file_off 0x6d8c6f4
+OnSendDataThread                 VA 0x6d9265c  file_off 0x6d8e65c
+OnRecvDataThread                 VA 0x6d930d0  file_off 0x6d8f0d0
+OnKeepAliveThread                VA 0x6d94354  file_off 0x6d90354
+Encrypt                          VA 0x6d92228  file_off 0x6d8e228
+LogFormat                        VA 0x6d916d8  file_off 0x6d8d6d8
+OnApplicationPause               VA 0x6d91144  file_off 0x6d8d144
+GetNowTimeS                      VA 0x6d942f8  file_off 0x6d902f8
+SecPlayerLoginReq_.ctor          VA 0x40cf4fc  file_off 0x40cb4fc
