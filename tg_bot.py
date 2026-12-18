@@ -51,42 +51,100 @@ def _save(path, obj):
     os.replace(tmp, path)
 
 
-def farm_pool(region: str = None):
+def farm_pool(region: str = None, include_flagged: bool = False):
     pool = _load(FARM_FILE, [])
+    if not include_flagged:
+        pool = [a for a in pool if not a.get("flagged")]
     if region:
         pool = [a for a in pool if a.get("region", "").upper() == region.upper()]
     return pool
 
 
+def mark_flagged(acc: dict):
+    acc["flagged"] = True
+    with _lock:
+        pool = _load(FARM_FILE, [])
+        for a in pool:
+            if a.get("uid") == acc.get("uid"):
+                a["flagged"] = True
+        _save(FARM_FILE, pool)
+
+
+DEV_FILE = os.path.join(DATA_DIR, "devices.json")
+LOGIN_COOLDOWN = int(os.environ.get("LOGIN_COOLDOWN", "7200"))
+
+
+def _persistent_device(acc: dict) -> dict:
+    """Every account keeps ONE device identity forever — like a real phone."""
+    uid = str(acc["uid"])
+    with _lock:
+        devs = _load(DEV_FILE, {})
+        d = devs.get(uid)
+        if not d or not d.get("unique_device_id"):
+            dev = random.choice(gg.DEVICES)
+            d = {
+                "unique_device_id": f"Google|{uuid.uuid4()}",
+                "client_ip": random.choice(gg.REGIONAL_IPS.get(acc.get("region", "BD").upper(), gg.REGIONAL_IPS["BD"])),
+                "brand": dev[0].split()[0] if dev[0] else "Samsung",
+                "model": dev[0],
+                "system_software": dev[1],
+                "gpu_renderer": dev[2],
+                "gpu_version": dev[3],
+            }
+            devs[uid] = d
+            _save(DEV_FILE, devs)
+    return d
+
+
 def login_farm_account(acc: dict) -> dict:
-    """Re-login a farm account, return dict with fresh jwt_token/server_url or {}."""
+    """Re-login a farm account with its persistent device identity."""
+    if acc.get("jwt_token") and acc.get("last_login") and time.time() - acc.get("last_login", 0) < LOGIN_COOLDOWN:
+        return acc
     api = gg.GarenaClient()
     region = acc.get("region", "BD")
     release_v, game_version, login_url, gop_url, app_version = gg.fetch_version_config(region, api.session)
-    lang = gg.Config.REGION_LANG.get(region.upper(), "en")
-    tok = api.grant_token(int(acc["uid"]), acc["password"], gop_url, app_version)
+    try:
+        tok = api.grant_token(int(acc["uid"]), acc["password"], gop_url, app_version)
+    except Exception:
+        tok = None
     if not tok:
+        mark_flagged(acc)
         return {}
-    client_ip = random.choice(gg.REGIONAL_IPS.get(region.upper(), gg.REGIONAL_IPS["BD"]))
-    device_id = f"Google|{uuid.uuid4()}"
-    dev = random.choice(gg.DEVICES)
-    dev_prof = {"model": dev[0], "system_software": dev[1], "gpu_renderer": dev[2], "gpu_version": dev[3]}
+    dev = _persistent_device(acc)
+    dev_prof = {
+        "model": dev["model"],
+        "system_software": dev.get("system_software", "Android 13"),
+        "gpu_renderer": dev.get("gpu_renderer", ""),
+        "gpu_version": dev.get("gpu_version", ""),
+    }
     try:
         mp, lp = gg.build_login_and_data_payloads(
             tok["access_token"], tok["open_id"], tok.get("platform", 4),
-            game_version, lang, region, client_ip, device_id=device_id, device_profile=dev_prof)
+            game_version, gg.Config.REGION_LANG.get(region.upper(), "en"), region,
+            dev["client_ip"], device_id=dev["unique_device_id"], device_profile=dev_prof)
     except Exception:
+        mark_flagged(acc)
         return {}
     res = api.major_login(mp, login_url, release_v)
     if not res:
+        mark_flagged(acc)
         return {}
     jwt = _gd(res, 8)
     server = _gd(res, 10) or "https://clientbp.ppmainecoonghj.com"
     if not jwt:
+        mark_flagged(acc)
         return {}
     acc["jwt_token"] = jwt
     acc["server_url"] = server
     acc["last_login"] = int(time.time())
+    with _lock:
+        pool = _load(FARM_FILE, [])
+        for a in pool:
+            if a.get("uid") == acc.get("uid"):
+                a["jwt_token"] = jwt
+                a["server_url"] = server
+                a["last_login"] = acc["last_login"]
+        _save(FARM_FILE, pool)
     return acc
 
 
@@ -95,7 +153,8 @@ def create_farm_account(region: str) -> dict:
     if not rec or not rec.get("uid"):
         return {}
     acc = {"uid": str(rec["uid"]), "password": rec["password"], "region": region.upper(),
-           "jwt_token": rec.get("jwt_token", ""), "server_url": rec.get("server_url", "")}
+           "jwt_token": rec.get("jwt_token", ""), "server_url": rec.get("server_url", ""),
+           "last_login": int(time.time())}
     pool = _load(FARM_FILE, [])
     pool.append(acc)
     _save(FARM_FILE, pool)
@@ -109,11 +168,11 @@ def _server_of(acc: dict) -> str:
     return "https://clientbp.ppmainecoonghj.com"
 
 
-def send_like(acc: dict, target_uid: int, region: str) -> bool:
+def send_like(acc: dict, target_uid: int, region: str) -> int:
     jwt = acc.get("jwt_token")
     server = _server_of(acc)
     if not jwt:
-        return False
+        return 0
     body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
     r = region.encode()
     body += gg.encode_varint(0x12) + gg.encode_varint(len(r)) + r
@@ -127,42 +186,52 @@ def send_like(acc: dict, target_uid: int, region: str) -> bool:
     }
     try:
         resp = requests.post(f"{server}/LikeProfile", headers=hdrs, data=payload, timeout=10, verify=False)
-        return resp.status_code == 200
+        return resp.status_code
     except Exception:
-        return False
+        return 0
 
 
 def get_profile(target_uid: int) -> dict:
     """Fetch full profile info via GetPlayerPersonalShow using a farm account."""
-    import random as _r
     pool = farm_pool()
-    acc = pool[0] if pool else create_farm_account("BD")
-    if not acc:
-        return {}
-    if not acc.get("jwt_token"):
-        acc = login_farm_account(acc) or {}
-    jwt = acc.get("jwt_token")
-    if not jwt:
-        return {}
-    server = _server_of(acc)
-    body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
-    payload = AES.new(bytes(gg.Config.AES_KEY), AES.MODE_CBC, bytes(gg.Config.AES_IV)).encrypt(pad(body, 16))
-    hdrs = {
-        "Authorization": f"Bearer {jwt}",
-        "X-Unity-Version": "2018.4.12f1", "X-GA": "v1 1",
-        "X-GA-SV": str(int(time.time())), "ReleaseVersion": gg.Config.RELEASE_VER,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-    }
-    try:
-        resp = requests.post(f"{server}/GetPlayerPersonalShow", headers=hdrs, data=payload, timeout=10, verify=False)
-    except Exception:
-        return {}
-    if resp.status_code != 200 or not resp.content:
-        return {}
-    d = gg.decode_protobuf_dict(resp.content)
-    if not d or "1" not in d:
-        return {}
+    accs = sorted([a for a in pool if a.get("jwt_token")],
+                  key=lambda a: a.get("last_login") or time.time(), reverse=True)[:5]
+    if not accs:
+        fresh = create_farm_account("BD")
+        if fresh:
+            accs = [fresh]
+    for acc in accs:
+        for attempt in range(2):
+            jwt = acc.get("jwt_token")
+            if not jwt:
+                break
+            server = _server_of(acc)
+            body = gg.encode_varint(0x08) + gg.encode_varint(int(target_uid))
+            payload = AES.new(bytes(gg.Config.AES_KEY), AES.MODE_CBC, bytes(gg.Config.AES_IV)).encrypt(pad(body, 16))
+            hdrs = {
+                "Authorization": f"Bearer {jwt}",
+                "X-Unity-Version": "2018.4.12f1", "X-GA": "v1 1",
+                "X-GA-SV": str(int(time.time())), "ReleaseVersion": gg.Config.RELEASE_VER,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            }
+            try:
+                resp = requests.post(f"{server}/GetPlayerPersonalShow", headers=hdrs, data=payload, timeout=10, verify=False)
+            except Exception:
+                break
+            if resp.status_code == 200 and resp.content:
+                d = gg.decode_protobuf_dict(resp.content)
+                if d and "1" in d:
+                    return _build_profile(d, target_uid)
+                break
+            if resp.status_code == 401 and attempt == 0:
+                acc = login_farm_account(acc) or acc
+                continue
+            break
+    return {}
+
+
+def _build_profile(d: dict, target_uid: int) -> dict:
     basic_raw = d["1"]["data"] if isinstance(d["1"], dict) else d["1"]
     b = gg.decode_protobuf_dict(basic_raw) or {}
 
@@ -257,11 +326,13 @@ def deliver_likes(target_uid: int, region: str, count: int, progress=None):
         a = acc
         if not a.get("jwt_token"):
             a = login_farm_account(a) or a
-        if a.get("jwt_token") and send_like(a, target_uid, region):
+        st = send_like(a, target_uid, region)
+        if st == 200:
             return a
-        a2 = login_farm_account(a)
-        if a2 and send_like(a2, target_uid, region):
-            return a2
+        if st in (0, 401):
+            a2 = login_farm_account(a)
+            if a2 and send_like(a2, target_uid, region) == 200:
+                return a2
         return {}
 
     def mark_used(acc: dict):
@@ -278,10 +349,11 @@ def deliver_likes(target_uid: int, region: str, count: int, progress=None):
             break
         with _lock:
             pool = _load(FARM_FILE, [])
-        cands = [a for a in pool
-                 if a["uid"] not in used_uids
-                 and a["uid"] not in attempted
-                 and a.get("region", "").upper() == region]
+        cands = sorted([a for a in pool
+                        if a["uid"] not in used_uids
+                        and a["uid"] not in attempted
+                        and a.get("region", "").upper() == region],
+                       key=lambda a: a.get("last_login") or time.time(), reverse=True)
         need = count - done
         while len(cands) < need + 2 and fails < 6:
             if progress and done == 0 and not cands:

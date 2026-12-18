@@ -16,7 +16,7 @@ _STATE = {"running": False, "log": []}
 def _pool():
     try:
         with open(FARM_FILE) as f:
-            return json.load(f)
+            return [a for a in json.load(f) if not a.get("flagged")]
     except Exception:
         return []
 
@@ -28,9 +28,14 @@ def _log(t):
 async def api_farm_pool(request):
     pool = _pool()
     st = auto.load_state()
+    try:
+        with open(FARM_FILE) as f:
+            all_accounts = json.load(f)
+    except Exception:
+        all_accounts = []
     return web.json_response({
         "count": len(pool),
-        "accounts": [{"uid": a.get("uid"), "region": a.get("region"), "has_jwt": bool(a.get("jwt_token"))} for a in pool],
+        "accounts": [{"uid": a.get("uid"), "region": a.get("region"), "has_jwt": bool(a.get("jwt_token")), "flagged": bool(a.get("flagged"))} for a in all_accounts],
         "presence": st.get("presence"),
         "last_checkin": st.get("last_checkin"),
         "last_checkin_result": st.get("last_checkin_result", {}),
