@@ -101,3 +101,51 @@ Head is 64B in the real capture; tail parses fully as MajorLoginRes:
 3. Watermark key source (SetInitWatermarkConfig ← ffanti config).
 4. Whether .143 even serves the lobby service (34.x may be the real lobby,
    VPS-blocked). A real-device PCAP decides both framing AND host in one shot.
+
+## Session 2026-12-18b — GetLoginData CRACKED (200) + like-drop isolation
+
+### GetLoginData 500 root cause: REGION COHERENCE
+- Our VPS-created accounts have JWT `lock_region: EUROPE, country_code: GB`
+  (server assigns region by SOURCE IP at creation; ChooseRegion → 400
+  `BR_ACCOUNT_UPDATE_REGION_FAILED` afterwards — region is locked).
+- The real capture's device JWT: `lock_region: BD`.
+- GetLoginData returns **500 `\n` for EVERY payload variant** (as-is replay of a
+  request that returned 200 from the phone included!) as long as request
+  field 26 ≠ JWT lock_region.
+- **Working recipe**: swap request field 26 (and region strings) to the JWT's
+  lock_region + fresh field-3 timestamp → **200**, full LoginData protobuf:
+  - field 1 account_id, 4 nickname, 14 **session gateway** (`ip:39698`),
+    32 backup gateway (`:39800`), 44 IDC list, 16/39/79/92 service urls,
+    88 sha1-ish, 34 blob. Real device responses additionally carry field 55
+    (22-char key, candidate watermark key) — ours omits it.
+- curl replay of the exact phone bytes still 500 → NOT TLS-fingerprint, it is
+  content (region) gating.
+- `AccountGenerator.create_one` NEW accounts come out `lock_region: BD`
+  (correct!) with `aes_ak`/`iv_i`/`functional_addrs` — GLD should work with
+  field 26=BD for them.
+- ⚠️ ops: an account logged in with a DIFFERENT device than the one used at
+  creation gets `Protection Bypass` immediately (8583112463 died this way).
+  create_one must persist its creation device into devices.json.
+
+### LikeProfile isolation (target 19467315083, fresh Level-2 account)
+- Real capture format confirmed: `protobuf {1: target_uid, 2: region_str}`
+  AES(static) — byte-identical to our send_like.
+- Sent from EUROPE-locked liker with `BD` and with `EUROPE`, and after a
+  CheckHackBehavior replay (200) — **likes still silently dropped**
+  (GetPlayerPersonalShow field 21 absent, GetLikedRecord `\n\x00`).
+- Conclusion stands: liker needs TCP-gateway gameplay/presence state.
+
+### TCP keystone — ruled out layers
+On the SESSION-ASSIGNED gateway (field 14, e.g. 98.98.162.34:39698) with the
+matched session ak/aiv: plain frame, payload-AES, full-frame-AES, heartbeat-
+then-login → all identical 9B `{2:11,4:11}`. Remaining unknowns:
+`GetInitPackageCmd()` value, `CalcInitWatermark(serverAddr, port, key)`
+algorithm, watermark key source (field 55 / ffanti). Real bodies behind
+thunk 0x898d1cc (method idx 0x278d5 / 0x278d6) — need method-pointer
+resolution via the OB56 metadata pipeline.
+
+### Working scripts
+- `probes/tcp_probe10_gld_replay.py` — GLD replay/variant builder.
+- VPS /tmp: `gld_new1.bin`, `gld_new2.bin` (real GLD plaintexts),
+  `chb1.bin` (real CheckHackBehavior plaintext), `gld_resp_ours.bin`
+  (our first 200 GLD response).
