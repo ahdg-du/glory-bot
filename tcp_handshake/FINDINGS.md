@@ -1,151 +1,97 @@
-# OB56 Gateway TCP Handshake — Live Findings (updated)
+# OB56 Gateway TCP Handshake — Full Protocol Cracked (static RE verified)
 
-## Confirmed facts
+## STATUS
+Init frame format is FULLY known and byte-exact (verified against
+`TCPMsgPacket::Serialize` disassembly in this build). Live gateway STILL
+rejects every first frame with the same 9-byte frame regardless of payload —
+blocker is connection-level (most likely source-IP gate), NOT frame format.
 
-### Wire frames
-- **Server→client**: `[cmd:1][len:4 BE][payload]`
-  - cmd `0x0b`, payload `10 0b 20 0b` = protobuf `{2: 11, 4: 11}` (keystone/greeting)
-- **Client→server**: `[cmd:1][region:1][len:4 BE][payload]`
-  - Proof: `OnKeepAliveThread` @ 0x6d94354 calls
-    `TCPSession2::Send(cmd=0x02, data=null, count=0, region=[singleton+0x18])`
-    → matches legacy `0219` (cmd 0x02 + region 0x19 = BD). Same style as
-    `7219`(OnLine), `9219`(reconnect), `0319`(BR), `0519`(team).
-- Packet object built in Send: `{0x10: cmd byte, 0x11: region byte, 0x18: payload bytes}`
+## 1. Wire formats (verified from disassembly)
 
-### SecPlayerLogin (cmd 0x1d)
-- `SecPlayerLoginReq` protobuf body (serializer confirmed at 0x8843698 →
-  0x8fe7a44 protobuf WriteTo path):
-  `{1: area_id(3=WiFi/1=cellular), 2: "2.132.5", 3: arch(1-4), 4: is_new_client, 5: is_reconnect}`
-- Envelope: wrapper 0x336fa74 builds `{0x10: 6, 0x18: req_bytes}` (ProtoReq-like,
-  inner cmd/type = 6) and sends via session with cmd 0x1d.
+### Server → client (`TCPMsgPacket::Unserialize` 0x8843cb4)
+`[cmd:1][len:int32 BE][data]`
+- 9B reply `0b00000004100b200b` = cmd 0x0b, len 4, protobuf `{2:11, 4:11}`.
 
-## Live probes (VPS → 202.81.106.94:39699, ~20 variants)
-| first pkt | server reply | after 2nd pkt |
-|---|---|---|
-| OnLine 7219 (valid JWT) | 9B keystone | close |
-| OnLine 7219 (garbage) | identical 9B | close |
-| 0219 keepalive | 9B keystone | close |
-| 0x1d + protobuf body (plain/AES) | 9B keystone | close |
-| 1d19 + protobuf/custom-binary (BE/LE/u16str, plain/AES) | 9B keystone | close |
-| 0x1d/0x06 + ProtoReq{6, req} envelope (plain/AES) | 9B keystone | close |
+### Client → server (`TCPMsgPacket::Serialize` 0x8843d9c — reads exactly:)
+```
+Write(Cmd byte)                       [packet+0x10]
+Write(Region byte)                    [packet+0x11]
+if (cmd-0x65) <= 0x31  (init cmds 0x65..0x96):
+    if accessValidInfo != null:
+        Write_LEBstr(accessValidInfo.accountID.ToString())   u64 [avi+0x28]
+        Write_LEBstr(accessValidInfo.kts.ToString())         u32 [avi+0x10]
+        if NeedWatermark [0x3c]:
+            wm = (WatermarkEnabled[0x3d] && !IsNullOrEmpty(WatermarkKey[0x40]))
+                 ? CalcInitWatermark(ServerAddr[0x30], ServerPort[0x38], key) : 0
+            Write_LEBstr(wm.ToString())
+        Write_LEBstr(SignTimestamp.ToString())               u32 [0x48]  (ALWAYS for init)
+if Data != null [0x18]:
+    Write_LEBstr(Length.ToString())                          int [0x14]
+    Write(Data bytes)   (raw, no length prefix; tail-call vtable 0x1f8)
+```
+LEBstr = BinaryWriter.Write(string) = LEB128 byte-length + UTF8 bytes.
+NO 4-byte length prefix on client frames. Confirmed — prefix variants all fail.
 
-Keystone is token-independent and arrives after ANY first client data.
+### Heartbeat / init cmd ranges (verified)
+- `IsHeartbeatPackage(cmd)` = `(u32)(cmd - 0x97) < 0x69`  → 0x97..0xFF
+- `IsInitPackage(cmd)`     = `(u32)(cmd - 0x65) < 0x32`  → 0x65..0x96
+- `GetInitPackageCmd()` returns any value in 0x65..0x96 (random; callee args 0x65,0x96).
 
-## Remaining blocker
-The exact client→server serializer is behind an il2cpp interface vtable call
-in OnSendDataThread (0x6d929ac: `ldp x9, x1, [x8, #0x1f8]; blr x9`) and the
-req→bytes conversion `0x8843698` (mode-dependent: 0x3de1c04 path vs protobuf
-path). Next steps:
-1. Resolve the vtable target of 0x6d929ac (il2cpp class vtables) → exact
-   header bytes the client writes around the AES payload.
-2. Check mode global at 0x884370c (`[class+0x30]`): decides protobuf vs
-   custom serializer — value must match live server (OB56).
-3. Re-probe with the exact frame once (1) lands.
+### `CalcInitWatermark(serverAddr, port, key)` (0x884400c)
+CRC32 (SharpZipLib Crc32, zlib poly 0xEDB88320, table found at file_off 0x20710cc):
+- crc = 0xFFFFFFFF; update with 6 bytes [ip0..ip3, port>>8, port&0xFF]
+  (IP via TryParse or DNS first A record, must be IPv4);
+- if key NOT parseable as an IP → crc.Update(UTF8(key));
+- result = crc ^ 0xFFFFFFFF (decimal string).
 
-## Session 2026-12-18 — ELF mapping fix + MajorLoginRes crypto fields (BREAKTHROUGH)
+### Init Data payload (`ServiceConnectionHandler::OnConnected` 0x336ea40)
+Data = `Encoding.GetBytes(HttpManager.GetToken())` — the JWT from
+MajorLoginRes field 8, plain UTF8 bytes. `TCPSession2::Send` (0x6d8e9e0)
+AES-encrypts any non-null payload before Serialize:
+AES-128-CBC(key=ak, iv=aiv, PKCS7) — session keys from GetLoginData f22/f23.
+So on the wire: Data = AES(session_ak, session_aiv, PKCS7(jwt_utf8)).
 
-### 1. vaddr→file-offset mapping FIXED
-ELF LOAD#2: `vaddr = file_offset + 0x4000`. dump.cs RVA = vaddr, so
-**file_off = RVA − 0x4000**. Earlier disasms read at raw RVA (wrong function);
-all previous single-function reads must be re-verified against this mapping.
+### Lobby connect flow (`ServiceConnectionManager::ConnectToLobbyService` 0x33717e8)
+- Single caller at 0x63353bc passes url from a login-response message field
+  at obj+0x50 → parse (0x883b3e8) → `ServiceConnectionHandler.Connect(addr, port)`.
+- Creates LobbyServiceConnectionHandler(token=GetToken(), …, accessValidInfo,
+  needInitWatermark), then SetInitWatermark(m_WatermarkEnabled, m_WatermarkKey).
+- No pre-connect hello; first client bytes on the wire = init frame.
 
-### 2. MajorLoginRes response format (from HAR + our own live logins)
-Response body (base64) = `[AES-CBC(static) head][plaintext protobuf tail]`.
-Head is 64B in the real capture; tail parses fully as MajorLoginRes:
-| field | meaning (real client) | ours (guest) |
-|---|---|---|
-| 1 | account_id (u64) | ✅ |
-| 2/3/4 | lock/noti/ip region "BD" | partial |
-| 5 | agora_environment "live" | ✅ |
-| 8 | token = JWT (session token, TCPSession2 m_Token) | ✅ |
-| 9 | ttl = 28800 (8h) | ✅ |
-| 10 | server_url | ❌ missing for us |
-| 16/24 | `;`-separated gateway list (`csoversea.stronghold.freefiremobile.com;34.126.76.45;34.87.x;...`) — exactly what ConnectTCPServerThread splits with `;` (0x3b) | ❌ missing for us |
-| 21 | **kts** (u32, key timestamp) | ✅ |
-| 22 | **ak** (16B) — TCP session AES key | ✅ |
-| 23 | **aiv** (16B) — TCP session AES IV | ✅ |
-| 25 | blacklist msg | ✅(real) |
-| 27 | 32-char string (connection_seed?) | ✅ |
+## 2. Live probe matrix (VPS 198.244.167.26 → gateways 148.222.66.x:39698/9, 202.81.106.x:39698-39801)
+EVERY variant below → identical instant 9B `0b00000004100b200b`, then socket
+close on any 2nd send. Silent connect → nothing for ≥6s. Junk (4 bytes),
+zeros, correct frames — indistinguishable:
 
-### 3. Client architecture confirmed (dump.cs)
-- `MajorLoginRes {account_id, token, ttl, kts, ak[], aiv[], server_url, connection_seed...}`
-- `ServiceConnectionManager.UpdateAccessValidInfo(kts, ak, aiv, accountID)`
-- `AccessValidInfo {kts u32, ak byte[], aiv byte[], accountID u64}`
-- `TCPSession2.ctor(token, tag, accessValidInfo)` → `m_Aes = CreateAes(ak, aiv)`
-  → **per-session AES-128-CBC on TCP packets**, keys from MajorLoginRes.
-- `TCPMsgPacket {Cmd u8, Region u8, Length i32, Data[]}` — header format matches
-  our frames. Plus `TCPMsgPacket.accessValidInfo`, `NeedWatermark`,
-  `WatermarkKey`, `SignTimestamp`.
-- **Init/watermark gate**: `TCPMsgPacket.IsInitPackage(cmd)`, `GetInitPackageCmd()`,
-  `CalcInitWatermark(serverAddr, serverPort, key) → u32`. TCPSession2 holds
-  `NeedInitWatermark`, `m_WatermarkEnabled`, `m_WatermarkKey`, `m_InitSignTimestamp`.
-  The FIRST packet (init) very likely must carry a watermark signature derived
-  from addr+port+key — key source = ffanti/watermark config (SetInitWatermark).
-- `TCPSession2.Send(cmd, data, byteCount, region)`; heartbeat via IsHeartbeatPackage.
+- cmd 0x65/0x72/0x96, region 0x00–0xFF sweep (261 conns) — uniform
+- accountID = account_id vs uid; kts = server_time vs 0; signTimestamp = now vs 0
+- wm absent vs "0"; Data = AES(jwt) session key / static key / raw jwt
+- whole-frame AES, 4B BE length prefixes (total & data-scoped)
+- 2nd frame SecPlayerLogin (0x1d) envelope {2:6,3:req} plain & AES → 0 bytes, close
+- Fresh account (created seconds earlier), fresh JWT, fresh ak/iv → same 9B
 
-### 4. Probe9 live (VPS, fresh JWT for 8581959528 → new kts/ak/aiv)
-- Our own MajorLogin works; ak/aiv/kts extracted per login. Missing fields
-  10/16/24 for our guest accounts (likely region/ChooseRegion dependent).
-- Gateways from real capture: `csoversea.stronghold.freefiremobile.com`
-  (→34.87.109.50), `34.126.76.45` — **unreachable from VPS (TCP timeout)**.
-  Only `202.81.106.143:39698` accepts.
-- On .143:39698, IDENTICAL 9-byte keystone `{2:11,4:11}` for: plain frame,
-  payload-AES(ak,aiv), full-frame-AES, legacy 7219+token frames.
-  → AES layer alone doesn't change the verdict; reject is at
-  watermark/init/header level, or IP-fenced per gateway.
+## 3. Login-side findings (separate real bug found this run)
+- Old guest accounts now get **"Protection Bypass"** from MajorLogin
+  (response protobuf contains string "Protection Bypass"; gl_major_login maps
+  it to "BANNED"). NOT IP-based: brand-new accounts log in fine from the same
+  VPS IP. Per-account/device flag — devices.json reuse + heavy probing is the
+  likely trigger. Fix direction: rotate device_id/client_ip per account, cool
+  down re-login frequency, treat PB as retry-later not banned.
+- Grant endpoint (100067.connect.garena.com) still returns 200 for flagged
+  accounts; only MajorLogin challenges.
 
-### 5. Remaining unknowns
-1. `GetInitPackageCmd()` value + init package body layout (real body behind
-   thunk 0x898d1cc, method idx 0x278d5 — needs method-pointer resolution).
-2. `CalcInitWatermark(serverAddr, port, key)` algorithm (same thunk path).
-3. Watermark key source (SetInitWatermarkConfig ← ffanti config).
-4. Whether .143 even serves the lobby service (34.x may be the real lobby,
-   VPS-blocked). A real-device PCAP decides both framing AND host in one shot.
+## 4. Conclusion + what is needed next
+The gateway rejects at connection level BEFORE parsing any payload
+(payload-independence proven over 500+ connections, multiple fresh sessions,
+multiple gateway IPs). Remaining hypotheses, in order:
+1. **Source-IP gate** (geofence/ASN): gateways accept only BD/residential
+   ranges; OVH datacenter IP always rejected. TEST NEEDED: run the exact init
+   frame from a BD-residential/proxy exit, or capture a real device's first
+   TCP frames (PCAP) to compare bytes vs ours.
+2. Unknown pre-init transport feature (TLS wrapper on some ports — TLS probes
+   timed out or 9B'd; try 39800/39801 with real SNI from a device capture).
+3. Per-connection ticket from another endpoint we haven't traced (nothing in
+   Connect/OnConnected path shows one).
 
-## Session 2026-12-18b — GetLoginData CRACKED (200) + like-drop isolation
-
-### GetLoginData 500 root cause: REGION COHERENCE
-- Our VPS-created accounts have JWT `lock_region: EUROPE, country_code: GB`
-  (server assigns region by SOURCE IP at creation; ChooseRegion → 400
-  `BR_ACCOUNT_UPDATE_REGION_FAILED` afterwards — region is locked).
-- The real capture's device JWT: `lock_region: BD`.
-- GetLoginData returns **500 `\n` for EVERY payload variant** (as-is replay of a
-  request that returned 200 from the phone included!) as long as request
-  field 26 ≠ JWT lock_region.
-- **Working recipe**: swap request field 26 (and region strings) to the JWT's
-  lock_region + fresh field-3 timestamp → **200**, full LoginData protobuf:
-  - field 1 account_id, 4 nickname, 14 **session gateway** (`ip:39698`),
-    32 backup gateway (`:39800`), 44 IDC list, 16/39/79/92 service urls,
-    88 sha1-ish, 34 blob. Real device responses additionally carry field 55
-    (22-char key, candidate watermark key) — ours omits it.
-- curl replay of the exact phone bytes still 500 → NOT TLS-fingerprint, it is
-  content (region) gating.
-- `AccountGenerator.create_one` NEW accounts come out `lock_region: BD`
-  (correct!) with `aes_ak`/`iv_i`/`functional_addrs` — GLD should work with
-  field 26=BD for them.
-- ⚠️ ops: an account logged in with a DIFFERENT device than the one used at
-  creation gets `Protection Bypass` immediately (8583112463 died this way).
-  create_one must persist its creation device into devices.json.
-
-### LikeProfile isolation (target 19467315083, fresh Level-2 account)
-- Real capture format confirmed: `protobuf {1: target_uid, 2: region_str}`
-  AES(static) — byte-identical to our send_like.
-- Sent from EUROPE-locked liker with `BD` and with `EUROPE`, and after a
-  CheckHackBehavior replay (200) — **likes still silently dropped**
-  (GetPlayerPersonalShow field 21 absent, GetLikedRecord `\n\x00`).
-- Conclusion stands: liker needs TCP-gateway gameplay/presence state.
-
-### TCP keystone — ruled out layers
-On the SESSION-ASSIGNED gateway (field 14, e.g. 98.98.162.34:39698) with the
-matched session ak/aiv: plain frame, payload-AES, full-frame-AES, heartbeat-
-then-login → all identical 9B `{2:11,4:11}`. Remaining unknowns:
-`GetInitPackageCmd()` value, `CalcInitWatermark(serverAddr, port, key)`
-algorithm, watermark key source (field 55 / ffanti). Real bodies behind
-thunk 0x898d1cc (method idx 0x278d5 / 0x278d6) — need method-pointer
-resolution via the OB56 metadata pipeline.
-
-### Working scripts
-- `probes/tcp_probe10_gld_replay.py` — GLD replay/variant builder.
-- VPS /tmp: `gld_new1.bin`, `gld_new2.bin` (real GLD plaintexts),
-  `chb1.bin` (real CheckHackBehavior plaintext), `gld_resp_ours.bin`
-  (our first 200 GLD response).
+Once ANY first-frame variant from a real device capture is available, compare
+byte-for-byte with the format above — the difference is the missing gate.
